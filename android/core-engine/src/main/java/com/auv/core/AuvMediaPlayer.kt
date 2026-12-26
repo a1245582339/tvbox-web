@@ -48,6 +48,7 @@ object AuvHttpClients {
 
     fun createMediaClient(): OkHttpClient {
         val builder = OkHttpClient.Builder()
+            .dns(Ipv4FirstDns)
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .followRedirects(true)
@@ -61,6 +62,7 @@ object AuvHttpClients {
 
     fun createPosterImageClient(): OkHttpClient {
         val builder = OkHttpClient.Builder()
+            .dns(Ipv4FirstDns)
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .followRedirects(true)
@@ -102,6 +104,8 @@ data class PlaybackUiState(
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,
     val errorMessage: String? = null,
+    val openToken: Long = 0L,
+    val errorOpenToken: Long = -1L,
     val audioTracks: List<TrackOption> = emptyList(),
     val subtitleTracks: List<TrackOption> = emptyList(),
 )
@@ -131,6 +135,7 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
     private var lastUsedMimeType: String? = null
     private var retriedMimeFlip: Boolean = false
     private var retriedDirectFallback: Boolean = false
+    private var currentOpenToken: Long = 0L
 
     init {
 
@@ -198,6 +203,7 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
                     isPlaying = false,
                     isBuffering = false,
                     errorMessage = formatFriendlyPlaybackError(error),
+                    errorOpenToken = currentOpenToken,
                 )
             }
         })
@@ -284,6 +290,22 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
         exoPlayer.playWhenReady = true
     }
 
+    /**
+     * Synchronously invalidates any pending error from a previous channel/episode before
+     * async stream resolution begins, preventing stale errors from triggering line failover
+     * on the newly selected channel.
+     */
+    fun prepareForSwitch(): Long {
+        val nextToken = ++currentOpenToken
+        _state.value = _state.value.copy(
+            errorMessage = null,
+            errorOpenToken = -1L,
+            openToken = nextToken,
+            isBuffering = true,
+        )
+        return nextToken
+    }
+
     fun open(
         url: String,
         startPositionMs: Long = 0L,
@@ -291,8 +313,14 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
         fallbackDirectUrl: String? = null,
         ua: String? = null,
         referer: String? = null,
-    ) {
-        _state.value = _state.value.copy(errorMessage = null, isBuffering = true)
+    ): Long {
+        val token = ++currentOpenToken
+        _state.value = _state.value.copy(
+            errorMessage = null,
+            errorOpenToken = -1L,
+            openToken = token,
+            isBuffering = true,
+        )
         lastOpenUrl = url
         lastFallbackDirectUrl = fallbackDirectUrl
         lastDirectUa = ua
@@ -303,6 +331,7 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
         applyDirectHeaders(null, null)
         val mimeType = inferMimeType(url, isLive)
         prepareMediaItem(url, startPositionMs, mimeType)
+        return token
     }
 
     fun togglePlayPause() {

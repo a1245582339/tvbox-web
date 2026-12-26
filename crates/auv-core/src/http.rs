@@ -1,6 +1,8 @@
 use crate::error::{AuvError, AuvResult};
 use async_trait::async_trait;
+use auv_proxy::Ipv4FirstDnsResolver;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -148,7 +150,9 @@ pub struct ReqwestTransport {
 
 impl ReqwestTransport {
     pub fn new() -> AuvResult<Self> {
+        let dns = Arc::new(Ipv4FirstDnsResolver);
         let follow_client = reqwest::Client::builder()
+            .dns_resolver(dns.clone())
             .connect_timeout(Duration::from_secs(12))
             .timeout(Duration::from_secs(25))
             .redirect(reqwest::redirect::Policy::limited(8))
@@ -157,6 +161,7 @@ impl ReqwestTransport {
             .map_err(|e| AuvError::Network(e.to_string()))?;
 
         let manual_client = reqwest::Client::builder()
+            .dns_resolver(dns)
             .connect_timeout(Duration::from_secs(12))
             .timeout(Duration::from_secs(25))
             .redirect(reqwest::redirect::Policy::none())

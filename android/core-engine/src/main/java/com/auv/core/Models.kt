@@ -624,8 +624,33 @@ object SyncClockAnchor {
 }
 
 object SyncSourceMatcher {
-    fun normalizeSourceUrl(raw: String?): String =
-        raw.orEmpty().trim().trimEnd('/')
+    fun normalizeSourceUrl(raw: String?): String {
+        val trimmed = raw.orEmpty().trim().trimEnd('/')
+        if (trimmed.isEmpty()) return ""
+        return runCatching {
+            val uri = java.net.URI(trimmed)
+            val scheme = uri.scheme?.lowercase() ?: return@runCatching trimmed
+            val rawHost = uri.rawAuthority?.substringAfter('@')?.substringBefore(':')
+                ?: uri.host
+                ?: return@runCatching trimmed
+            val asciiHost = java.net.IDN.toASCII(rawHost).lowercase()
+            val portPart = if (uri.port != -1) ":${uri.port}" else ""
+            val pathPart = (uri.rawPath ?: "").trimEnd('/')
+            val queryPart = uri.rawQuery?.let { "?$it" }.orEmpty()
+            "$scheme://$asciiHost$portPart$pathPart$queryPart"
+        }.getOrElse {
+            // Fallback for non-ASCII hostnames rejected by java.net.URI (e.g. http://www.饭太硬.cc/tv)
+            val match = Regex("^(https?)://([^/?#]+)(.*)$", RegexOption.IGNORE_CASE).matchEntire(trimmed)
+                ?: return@getOrElse trimmed
+            val scheme = match.groupValues[1].lowercase()
+            val authority = match.groupValues[2]
+            val rest = match.groupValues[3].trimEnd('/')
+            val hostPart = authority.substringBefore(':')
+            val portPart = authority.substringAfter(':', "").let { if (it.isNotEmpty()) ":$it" else "" }
+            val asciiHost = runCatching { java.net.IDN.toASCII(hostPart).lowercase() }.getOrDefault(hostPart.lowercase())
+            "$scheme://$asciiHost$portPart$rest"
+        }
+    }
 
     fun isSameSourceUrl(a: String?, b: String?): Boolean =
         normalizeSourceUrl(a) == normalizeSourceUrl(b)
@@ -652,5 +677,80 @@ object SyncSourceMatcher {
         } else {
             PairingConflictBranch.CONFLICT_PROMPT_OVERWRITE
         }
+    }
+}
+
+data class LiveSelectionTarget(
+    val groupIdx: Int,
+    val channelIdx: Int,
+    val channel: LiveChannel,
+)
+
+/**
+ * Deterministic live source fallback & channel preservation policy shared by Mobile and TV.
+ * - Explicit user source switches (`allowFallback = false`) NEVER silently snap back to source 0.
+ * - Cold bootstrap (`allowFallback = true`) tries remaining sources only when no playlist is loaded yet.
+ * - Background/sync reloads preserve the user's currently playing channel whenever it still exists.
+ */
+object LiveSourceLoadPolicy {
+    fun candidateIndices(requestedIdx: Int, totalSources: Int, allowFallback: Boolean): List<Int> {
+        if (totalSources <= 0 || requestedIdx !in 0 until totalSources) return emptyList()
+        if (!allowFallback) return listOf(requestedIdx)
+        return listOf(requestedIdx) + (0 until totalSources).filter { it != requestedIdx }
+    }
+
+    fun findGroupIndexForChannel(
+        groups: List<LiveGroup>,
+        channel: LiveChannel,
+        preferredGroupIdx: Int = 0,
+    ): Int {
+        if (groups.isEmpty()) return 0
+        if (preferredGroupIdx in groups.indices) {
+            val preferred = groups[preferredGroupIdx]
+            if (preferred.channels.any { it.id == channel.id || (it.name == channel.name && it.group == channel.group) }) {
+                return preferredGroupIdx
+            }
+        }
+        val byId = groups.indexOfFirst { g -> g.channels.any { it.id == channel.id } }
+        if (byId >= 0) return byId
+        val byGroupAndName = groups.indexOfFirst { g ->
+            g.name == channel.group && g.channels.any { it.name == channel.name }
+        }
+        if (byGroupAndName >= 0) return byGroupAndName
+        return preferredGroupIdx.coerceIn(0, groups.lastIndex)
+    }
+
+    fun resolveSelection(
+        groups: List<LiveGroup>,
+        currentChannel: LiveChannel?,
+        currentGroupIdx: Int = 0,
+        preserveSelection: Boolean = false,
+    ): LiveSelectionTarget? {
+        if (groups.isEmpty()) return null
+        if (preserveSelection && currentChannel != null) {
+            val gIdx = findGroupIndexForChannel(groups, currentChannel, currentGroupIdx)
+            val grp = groups.getOrNull(gIdx)
+            if (grp != null) {
+                val cIdx = grp.channels.indexOfFirst { it.id == currentChannel.id }
+                    .takeIf { it >= 0 }
+                    ?: grp.channels.indexOfFirst { it.name == currentChannel.name }
+                if (cIdx >= 0) {
+                    return LiveSelectionTarget(gIdx, cIdx, grp.channels[cIdx])
+                }
+            }
+            for ((idx, grpItem) in groups.withIndex()) {
+                val cIdx = grpItem.channels.indexOfFirst { it.id == currentChannel.id || it.name == currentChannel.name }
+                if (cIdx >= 0) {
+                    return LiveSelectionTarget(idx, cIdx, grpItem.channels[cIdx])
+                }
+            }
+        }
+        for ((idx, grp) in groups.withIndex()) {
+            val first = grp.channels.firstOrNull()
+            if (first != null) {
+                return LiveSelectionTarget(idx, 0, first)
+            }
+        }
+        return null
     }
 }

@@ -2448,13 +2448,14 @@ private fun CinemaPosterCard(
 private fun MobileLiveScreen(vm: MobileViewModel) {
     val sources by vm.liveSources.collectAsState()
     val activeSrcIdx by vm.activeLiveSourceIdx.collectAsState()
+    val loadingSrcIdx by vm.loadingLiveSourceIdx.collectAsState()
     val groups by vm.liveGroups.collectAsState()
+    val selectedGroupIdx by vm.activeLiveGroupIdx.collectAsState()
     val loading by vm.liveLoading.collectAsState()
     val error by vm.liveError.collectAsState()
     val activeChannel by vm.activeLiveChannel.collectAsState()
     val activeLineIdx by vm.activeLiveLineIdx.collectAsState()
 
-    var selectedGroupIdx by remember { mutableIntStateOf(0) }
     var isFullscreen by remember { mutableStateOf(false) }
 
     BackHandler(enabled = isFullscreen) {
@@ -2469,12 +2470,14 @@ private fun MobileLiveScreen(vm: MobileViewModel) {
     DisposableEffect(Unit) { onDispose { livePlayer.release() } }
 
     var triedLinesForCh by remember(activeChannel?.id) { mutableIntStateOf(0) }
+    var activeOpenToken by remember { mutableLongStateOf(-1L) }
 
     LaunchedEffect(activeChannel, activeLineIdx) {
         val ch = activeChannel ?: return@LaunchedEffect
         val line = ch.lines.getOrNull(activeLineIdx) ?: ch.lines.firstOrNull() ?: return@LaunchedEffect
+        activeOpenToken = livePlayer.prepareForSwitch()
         vm.repo.ensureProxyStarted()
-        livePlayer.open(
+        activeOpenToken = livePlayer.open(
             url = vm.repo.buildLiveProxyUrl(line.url, line.ua, line.referer),
             startPositionMs = 0L,
             isLive = true,
@@ -2484,9 +2487,13 @@ private fun MobileLiveScreen(vm: MobileViewModel) {
         )
     }
 
-    LaunchedEffect(liveState.errorMessage, activeChannel?.id, activeLineIdx) {
+    LaunchedEffect(liveState.errorMessage, liveState.errorOpenToken, activeChannel?.id, activeLineIdx) {
         val ch = activeChannel ?: return@LaunchedEffect
-        if (liveState.errorMessage != null && ch.lines.size > 1 && triedLinesForCh + 1 < ch.lines.size) {
+        if (liveState.errorMessage != null &&
+            liveState.errorOpenToken == activeOpenToken &&
+            ch.lines.size > 1 &&
+            triedLinesForCh + 1 < ch.lines.size
+        ) {
             triedLinesForCh += 1
             vm.selectLiveChannel(ch, (activeLineIdx + 1) % ch.lines.size)
         }
@@ -2574,10 +2581,11 @@ private fun MobileLiveScreen(vm: MobileViewModel) {
         if (!isFullscreen) {
             if (sources.size > 1) {
                 LazyRow(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    itemsIndexed(sources) { idx, src ->
-                        CinemaFilterPill(src.name, idx == activeSrcIdx) {
-                            selectedGroupIdx = 0
-                            vm.loadLiveSource(idx)
+                    itemsIndexed(sources, key = { idx, src -> "${idx}_${src.url}" }) { idx, src ->
+                        val isLoadingThis = loadingSrcIdx == idx && idx != activeSrcIdx
+                        val pillLabel = if (isLoadingThis) "${src.name} · 加载中" else src.name
+                        CinemaFilterPill(pillLabel, idx == activeSrcIdx || isLoadingThis) {
+                            vm.loadLiveSource(idx, allowFallback = false)
                         }
                     }
                 }
@@ -2586,14 +2594,15 @@ private fun MobileLiveScreen(vm: MobileViewModel) {
             }
 
             if (groups.isNotEmpty()) {
+                val safeGroupIdx = selectedGroupIdx.coerceIn(0, groups.lastIndex)
                 LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 10.dp)) {
-                    itemsIndexed(groups) { idx, g ->
-                        CinemaFilterPill("${g.name} · ${g.channels.size}", idx == selectedGroupIdx) { selectedGroupIdx = idx }
+                    itemsIndexed(groups, key = { idx, g -> "${activeSrcIdx}_${idx}_${g.name}" }) { idx, g ->
+                        CinemaFilterPill("${g.name} · ${g.channels.size}", idx == safeGroupIdx) { vm.selectLiveGroup(idx) }
                     }
                 }
-                val channels = groups.getOrNull(selectedGroupIdx)?.channels.orEmpty()
+                val channels = groups.getOrNull(safeGroupIdx)?.channels.orEmpty()
                 LazyColumn(contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 104.dp), verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.weight(1f)) {
-                    itemsIndexed(channels) { idx, ch ->
+                    itemsIndexed(channels, key = { idx, ch -> "${activeSrcIdx}_${safeGroupIdx}_${ch.id}_$idx" }) { idx, ch ->
                         val active = activeChannel?.id == ch.id
                         val rowMod = if (active) {
                             Modifier.fillMaxWidth().cyanSelectedGlass(RoundedCornerShape(12.dp))

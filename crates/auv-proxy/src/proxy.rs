@@ -7,6 +7,7 @@ use axum::{
     Router,
 };
 use futures_util::{stream, StreamExt};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
@@ -2144,6 +2145,32 @@ async fn proxy_handler(
     (status, out_headers, body).into_response()
 }
 
+/// Custom DNS resolver that prioritizes IPv4 addresses ahead of IPv6 while retaining
+/// IPv6 addresses as fallback so IPv6-only IPTV streams continue to work without stalling
+/// dual-stack Cloudflare/CDN hosts on blackholed IPv6 routes.
+#[derive(Debug, Default, Clone)]
+pub struct Ipv4FirstDnsResolver;
+
+pub fn sort_addrs_ipv4_first(mut addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    addrs.sort_by_key(|addr| if addr.is_ipv4() { 0u8 } else { 1u8 });
+    addrs
+}
+
+impl Resolve for Ipv4FirstDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            let sorted = sort_addrs_ipv4_first(addrs);
+            let iter: Addrs = Box::new(sorted.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 pub fn create_proxy_router() -> Result<(Router, Arc<ProxyState>), String> {
     create_proxy_router_with_profile(ProxyProfile::Desktop)
 }
@@ -2152,8 +2179,10 @@ pub fn create_proxy_router_with_profile(
     profile: ProxyProfile,
 ) -> Result<(Router, Arc<ProxyState>), String> {
     let cfg = profile.config();
+    let dns = Arc::new(Ipv4FirstDnsResolver);
     let follow_client = reqwest::Client::builder()
         .http1_only()
+        .dns_resolver(dns.clone())
         .connect_timeout(Duration::from_secs(12))
         .tcp_nodelay(true)
         .tcp_keepalive(Duration::from_secs(30))
@@ -2166,6 +2195,7 @@ pub fn create_proxy_router_with_profile(
 
     let fresh_client = reqwest::Client::builder()
         .http1_only()
+        .dns_resolver(dns.clone())
         .connect_timeout(Duration::from_secs(12))
         .tcp_nodelay(true)
         .pool_max_idle_per_host(0)
@@ -2176,6 +2206,7 @@ pub fn create_proxy_router_with_profile(
 
     let manual_client = reqwest::Client::builder()
         .http1_only()
+        .dns_resolver(dns)
         .connect_timeout(Duration::from_secs(12))
         .tcp_nodelay(true)
         .pool_max_idle_per_host(16)
@@ -2970,5 +3001,20 @@ mod tests {
         let seg_bytes = seg_res.bytes().await.unwrap();
         assert_eq!(seg_bytes.len(), 188);
         assert_eq!(seg_bytes[0], 0x47);
+    }
+
+    #[test]
+    fn sort_addrs_ipv4_first_prioritizes_v4_and_keeps_v6_fallback() {
+        let v6_a: SocketAddr = "[2606:4700:3036::ac43:a6d5]:443".parse().unwrap();
+        let v6_b: SocketAddr = "[2409:8087::1]:8080".parse().unwrap();
+        let v4_a: SocketAddr = "172.67.166.213:443".parse().unwrap();
+        let v4_b: SocketAddr = "104.21.41.195:443".parse().unwrap();
+
+        let sorted = sort_addrs_ipv4_first(vec![v6_a, v4_a, v6_b, v4_b]);
+        assert_eq!(sorted, vec![v4_a, v4_b, v6_a, v6_b]);
+
+        // IPv6-only IPTV streams are preserved untouched
+        let v6_only = sort_addrs_ipv4_first(vec![v6_a, v6_b]);
+        assert_eq!(v6_only, vec![v6_a, v6_b]);
     }
 }

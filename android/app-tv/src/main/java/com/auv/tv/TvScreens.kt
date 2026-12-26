@@ -2578,6 +2578,7 @@ private fun TvLiveStage(vm: TvViewModel, onExitLive: () -> Unit) {
     val currentGroup = groups.getOrNull(groupIdx)
     val currentChannel = currentGroup?.channels?.getOrNull(channelIdx)
     var triedLinesForChannel by remember(currentChannel?.id) { mutableIntStateOf(0) }
+    var activeOpenToken by remember { mutableStateOf(-1L) }
 
     LaunchedEffect(drawerVisible, sources.size) {
         if (!drawerVisible && sources.isNotEmpty()) {
@@ -2585,9 +2586,13 @@ private fun TvLiveStage(vm: TvViewModel, onExitLive: () -> Unit) {
         }
     }
 
-    LaunchedEffect(pState.errorMessage, currentChannel?.id, lineIdx) {
+    LaunchedEffect(pState.errorMessage, pState.errorOpenToken, currentChannel?.id, lineIdx) {
         val ch = currentChannel ?: return@LaunchedEffect
-        if (pState.errorMessage != null && ch.lines.size > 1 && triedLinesForChannel + 1 < ch.lines.size) {
+        if (pState.errorMessage != null &&
+            pState.errorOpenToken == activeOpenToken &&
+            ch.lines.size > 1 &&
+            triedLinesForChannel + 1 < ch.lines.size
+        ) {
             triedLinesForChannel += 1
             vm.stepLiveLine(1)
         }
@@ -2605,8 +2610,9 @@ private fun TvLiveStage(vm: TvViewModel, onExitLive: () -> Unit) {
         val ch = currentChannel ?: return@LaunchedEffect
         val line = ch.lines.getOrNull(lineIdx) ?: ch.lines.firstOrNull() ?: return@LaunchedEffect
         infoVisible = true
+        activeOpenToken = player.prepareForSwitch()
         vm.repo.ensureProxyStarted()
-        player.open(
+        activeOpenToken = player.open(
             url = vm.repo.buildLiveProxyUrl(line.url, line.ua, line.referer),
             startPositionMs = 0L,
             isLive = true,

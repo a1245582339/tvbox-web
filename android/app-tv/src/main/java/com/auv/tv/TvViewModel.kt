@@ -17,6 +17,7 @@ import com.auv.core.HomePayload
 import com.auv.core.LanPushPayload
 import com.auv.core.LiveChannel
 import com.auv.core.LiveGroup
+import com.auv.core.LiveSourceLoadPolicy
 import com.auv.core.LoggedInSyncDrive
 import com.auv.core.MultiRepoEntry
 import com.auv.core.NetdiskSyncStatus
@@ -285,6 +286,9 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     private var qrJob: Job? = null
     private var qrAutoSelectForRefresh: Boolean = false
     private var relayResolveJob: Job? = null
+    private var liveLoadJob: Job? = null
+    private var liveLoadSeq: Long = 0L
+    private var activeLoadedLiveSourceUrl: String? = null
     private var pendingAutoSelectSyncDrive: String? = null
     private var detailProbeJob: Job? = null
     private var sitePatrolJob: Job? = null
@@ -305,7 +309,12 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
             loadHome(_activeSiteKey.value, forceRefresh = false)
             if (repo.store.liveSubUrl.isNotBlank()) {
                 runCatching { repo.resolveCustomLive(repo.store.liveSubUrl) }
-                    .onSuccess { _liveSources.value = it.sources }
+                    .onSuccess {
+                        _liveSources.value = it.sources
+                        if (_activeTab.value == TvTab.LIVE && _liveGroups.value.isEmpty() && it.sources.isNotEmpty()) {
+                            loadLiveSource(0, allowFallback = true)
+                        }
+                    }
             }
 
             // Silent netdisk sync pull & merge on startup if linked
@@ -381,8 +390,8 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         _activeTab.value = tab
-        if (tab == TvTab.LIVE && _liveGroups.value.isEmpty() && _liveSources.value.isNotEmpty()) {
-            loadLiveSource(0)
+        if (tab == TvTab.LIVE && _liveGroups.value.isEmpty() && _liveSources.value.isNotEmpty() && !_liveLoading.value) {
+            loadLiveSource(0, allowFallback = true)
         }
         if (tab == TvTab.HISTORY || tab == TvTab.HOME) {
             refreshHistoryAndFollowFlows()
@@ -519,8 +528,10 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
             _subscription.value = null
             _multiRepos.value = emptyList()
             if (repo.store.liveSubUrl.isBlank()) {
+                cancelLiveLoad()
                 _liveSources.value = emptyList()
                 _liveGroups.value = emptyList()
+                activeLoadedLiveSourceUrl = null
             }
             refreshHealthySiteFlows()
             selectSite("__douban__")
@@ -544,7 +555,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                         if (repo.store.liveSubUrl.isBlank() && sub.lives.isNotEmpty()) {
                             _liveSources.value = sub.lives
                             if (_activeTab.value == TvTab.LIVE && _liveGroups.value.isEmpty()) {
-                                loadLiveSource(0)
+                                loadLiveSource(0, allowFallback = true)
                             }
                         }
                         val first = _healthySites.value.firstOrNull()?.site
@@ -586,12 +597,14 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (cleanUrl.isEmpty()) {
             if (fromSync) return
+            cancelLiveLoad()
             repo.clearLiveSubscription()
             val fallbackLives = _subscription.value?.lives.orEmpty()
             _liveSources.value = fallbackLives
             _liveGroups.value = emptyList()
+            activeLoadedLiveSourceUrl = null
             if (fallbackLives.isNotEmpty()) {
-                loadLiveSource(0, forceRefresh = true)
+                loadLiveSource(0, forceRefresh = true, allowFallback = true)
             }
             showBanner("已清空独立直播源")
             return
@@ -601,8 +614,23 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
             _liveError.value = null
             runCatching { repo.resolveCustomLive(cleanUrl) }
                 .onSuccess { res ->
+                    val prevLoadedUrl = activeLoadedLiveSourceUrl
+                    val matchedIdx = if (fromSync && !prevLoadedUrl.isNullOrBlank()) {
+                        res.sources.indexOfFirst { SyncSourceMatcher.isSameSourceUrl(it.url, prevLoadedUrl) }
+                    } else {
+                        -1
+                    }
                     _liveSources.value = res.sources
-                    loadLiveSource(0, forceRefresh = true)
+                    if (matchedIdx >= 0 && _liveGroups.value.isNotEmpty()) {
+                        _liveLoading.value = false
+                    } else {
+                        loadLiveSource(
+                            index = 0,
+                            forceRefresh = !fromSync,
+                            allowFallback = true,
+                            preserveCurrentChannel = fromSync,
+                        )
+                    }
                     if (!fromSync) {
                         showBanner("已同步直播源（${res.sources.size} 条路线）")
                         if (repo.getSyncStatus().isLinked) {
@@ -614,8 +642,8 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                     val err = friendlyError(it, "直播源解析失败")
                     _liveError.value = err
                     if (!fromSync) showBanner(err)
+                    _liveLoading.value = false
                 }
-            _liveLoading.value = false
         }
     }
 
@@ -688,31 +716,87 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         else -> t.message?.removePrefix("reason=")?.ifBlank { fallback } ?: fallback
     }
 
-    fun loadLiveSource(index: Int, forceRefresh: Boolean = false) {
+    private fun cancelLiveLoad() {
+        liveLoadJob?.cancel()
+        liveLoadJob = null
+        liveLoadSeq += 1L
+        _liveLoading.value = false
+    }
+
+    fun loadLiveSource(
+        index: Int,
+        forceRefresh: Boolean = false,
+        allowFallback: Boolean = false,
+        preserveCurrentChannel: Boolean = false,
+    ) {
         val sources = _liveSources.value
         if (sources.isEmpty() || index !in sources.indices) return
-        viewModelScope.launch {
-            _liveLoading.value = true
+        val requestedSource = sources[index]
+        liveLoadJob?.cancel()
+        val reqSeq = ++liveLoadSeq
+        _liveLoading.value = true
+        if (_liveGroups.value.isEmpty()) {
             _liveError.value = null
-            var lastErr: Throwable? = null
-            val tryOrder = listOf(index) + sources.indices.filter { it != index }
-            for (candidateIdx in tryOrder) {
-                val src = sources[candidateIdx]
-                val res = runCatching { repo.loadLiveGroups(src, forceRefresh) }
-                val groups = res.getOrNull()
-                if (groups != null && groups.isNotEmpty()) {
-                    _liveGroups.value = groups
-                    _liveGroupIdx.value = 0
-                    _liveChannelIdx.value = 0
-                    _liveLineIdx.value = 0
-                    _cacheCount.value = repo.store.getPageCacheEntryCount()
-                    _liveLoading.value = false
-                    return@launch
+        }
+
+        liveLoadJob = viewModelScope.launch {
+            try {
+                var lastErr: Throwable? = null
+                val tryOrder = LiveSourceLoadPolicy.candidateIndices(
+                    requestedIdx = index,
+                    totalSources = sources.size,
+                    allowFallback = allowFallback,
+                )
+                for (candidateIdx in tryOrder) {
+                    if (reqSeq != liveLoadSeq) return@launch
+                    val src = sources[candidateIdx]
+                    val res = runCatching { repo.loadLiveGroups(src, forceRefresh) }
+                    if (reqSeq != liveLoadSeq) return@launch
+                    val groups = res.getOrNull()
+                    if (groups != null && groups.isNotEmpty()) {
+                        val sameSourceReload = activeLoadedLiveSourceUrl == src.url
+                        val prevCh = currentLiveChannel()
+                        val target = LiveSourceLoadPolicy.resolveSelection(
+                            groups = groups,
+                            currentChannel = prevCh,
+                            currentGroupIdx = _liveGroupIdx.value,
+                            preserveSelection = preserveCurrentChannel || sameSourceReload,
+                        )
+                        _liveGroups.value = groups
+                        activeLoadedLiveSourceUrl = src.url
+                        _liveError.value = null
+                        if (target != null) {
+                            val changedChannel = prevCh?.id != target.channel.id
+                            _liveGroupIdx.value = target.groupIdx
+                            _liveChannelIdx.value = target.channelIdx
+                            if (changedChannel) {
+                                _liveLineIdx.value = 0
+                            } else {
+                                _liveLineIdx.value = _liveLineIdx.value
+                                    .coerceIn(0, (target.channel.lines.size - 1).coerceAtLeast(0))
+                            }
+                        } else {
+                            _liveGroupIdx.value = 0
+                            _liveChannelIdx.value = 0
+                            _liveLineIdx.value = 0
+                        }
+                        _cacheCount.value = repo.store.getPageCacheEntryCount()
+                        return@launch
+                    }
+                    lastErr = res.exceptionOrNull()
                 }
-                lastErr = res.exceptionOrNull()
+                if (reqSeq != liveLoadSeq) return@launch
+                val errMsg = lastErr?.let { friendlyError(it, "直播频道加载失败") } ?: "直播源暂无可用频道"
+                if (_liveGroups.value.isNotEmpty()) {
+                    showBanner("「${requestedSource.name}」$errMsg")
+                } else {
+                    _liveError.value = errMsg
+                }
+            } finally {
+                if (reqSeq == liveLoadSeq) {
+                    _liveLoading.value = false
+                }
             }
-            _liveError.value = lastErr?.let { friendlyError(it, "直播频道加载失败") } ?: "直播源暂无可用频道"
-            _liveLoading.value = false
         }
     }
 
@@ -720,6 +804,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         _liveGroups.value.getOrNull(_liveGroupIdx.value)?.channels?.getOrNull(_liveChannelIdx.value)
 
     fun stepLiveChannel(delta: Int) {
+        cancelLiveLoad()
         val channels = _liveGroups.value.getOrNull(_liveGroupIdx.value)?.channels.orEmpty()
         if (channels.isEmpty()) return
         val next = (_liveChannelIdx.value + delta + channels.size) % channels.size
@@ -734,6 +819,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun selectLiveChannel(groupIdx: Int, channelIdx: Int) {
+        cancelLiveLoad()
         _liveGroupIdx.value = groupIdx
         _liveChannelIdx.value = channelIdx
         _liveLineIdx.value = 0

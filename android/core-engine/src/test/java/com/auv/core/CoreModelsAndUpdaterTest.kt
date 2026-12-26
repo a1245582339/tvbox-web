@@ -6,6 +6,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -430,5 +431,93 @@ class CoreModelsAndUpdaterTest {
         assertEquals("Google Pixel 7", AuvRepository.formatReadableDeviceName("Google", "Pixel 7", "mobile"))
         assertEquals("Android TV", AuvRepository.formatReadableDeviceName("", "", "tv"))
         assertEquals("Android 手机", AuvRepository.formatReadableDeviceName(null, null, "mobile"))
+    }
+
+    @Test
+    fun liveSourceLoadPolicyNeverFallsBackToSourceZeroOnExplicitSwitchAndPreservesSelection() {
+        // Explicit user tap on source 2 (e.g. 虎牙一起看) must ONLY attempt source 2 — never snap back to source 0
+        assertEquals(
+            listOf(2),
+            LiveSourceLoadPolicy.candidateIndices(requestedIdx = 2, totalSources = 5, allowFallback = false),
+        )
+        // Cold bootstrap (allowFallback = true) tries requested first, then remaining sources
+        assertEquals(
+            listOf(0, 1, 2, 3, 4),
+            LiveSourceLoadPolicy.candidateIndices(requestedIdx = 0, totalSources = 5, allowFallback = true),
+        )
+        assertEquals(
+            emptyList<Int>(),
+            LiveSourceLoadPolicy.candidateIndices(requestedIdx = 9, totalSources = 5, allowFallback = false),
+        )
+
+        val chDefault = LiveChannel(
+            id = "电影在线::赵本山经典小品",
+            name = "赵本山经典小品",
+            group = "电影在线",
+            lines = listOf(LiveLine(label = "线路 1", url = "https://example.com/1.m3u8")),
+        )
+        val chCctv5 = LiveChannel(
+            id = "IPV4线路::CCTV-5",
+            name = "CCTV-5",
+            group = "IPV4线路",
+            lines = listOf(
+                LiveLine(label = "线路 1", url = "https://example.com/cctv5_a.m3u8"),
+                LiveLine(label = "线路 2", url = "https://example.com/cctv5_b.m3u8"),
+            ),
+        )
+        val chHunan = LiveChannel(
+            id = "卫视::湖南卫视",
+            name = "湖南卫视",
+            group = "卫视",
+            lines = listOf(LiveLine(label = "线路 1", url = "https://example.com/hunan.m3u8")),
+        )
+        val groups = listOf(
+            LiveGroup(name = "电影在线", channels = listOf(chDefault)),
+            LiveGroup(name = "IPV4线路", channels = listOf(chCctv5)),
+            LiveGroup(name = "卫视", channels = listOf(chHunan)),
+        )
+
+        // When reloading/syncing the same source, preserve the user's chosen channel instead of jumping back to group 0 / ch 0
+        val preserved = LiveSourceLoadPolicy.resolveSelection(
+            groups = groups,
+            currentChannel = chHunan,
+            currentGroupIdx = 2,
+            preserveSelection = true,
+        )
+        assertNotNull(preserved)
+        assertEquals(2, preserved!!.groupIdx)
+        assertEquals(0, preserved.channelIdx)
+        assertEquals("卫视::湖南卫视", preserved.channel.id)
+
+        // Switching to a brand-new source selects its first available channel cleanly
+        val fresh = LiveSourceLoadPolicy.resolveSelection(
+            groups = groups,
+            currentChannel = chHunan,
+            currentGroupIdx = 2,
+            preserveSelection = false,
+        )
+        assertNotNull(fresh)
+        assertEquals(0, fresh!!.groupIdx)
+        assertEquals("电影在线::赵本山经典小品", fresh.channel.id)
+
+        // Finding group index for a channel clicked in another group stays accurate
+        assertEquals(1, LiveSourceLoadPolicy.findGroupIndexForChannel(groups, chCctv5, preferredGroupIdx = 0))
+        assertEquals(2, LiveSourceLoadPolicy.findGroupIndexForChannel(groups, chHunan, preferredGroupIdx = 2))
+    }
+
+    @Test
+    fun syncSourceMatcherTreatsUnicodeAndPunycodeIdnUrlsAsIdentical() {
+        assertTrue(
+            SyncSourceMatcher.isSameSourceUrl(
+                "http://www.饭太硬.cc/tv",
+                "http://www.xn--sss604efuw.cc/tv/",
+            ),
+        )
+        assertTrue(
+            SyncSourceMatcher.isSameSourceUrl(
+                "HTTP://WWW.饭太硬.CC/tv",
+                "http://www.xn--sss604efuw.cc/tv",
+            ),
+        )
     }
 }
